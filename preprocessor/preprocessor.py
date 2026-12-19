@@ -32,54 +32,40 @@ def get_current_sydney_date(current_date: Optional[date] = None) -> date:
     return current_date
 
 
-def get_active_date_bounds(current_date: Optional[date] = None) -> Tuple[date, date]:
+def get_active_date_bounds(
+    current_date: Optional[date] = None,
+    days_before: int = END_DATE_GRACE_DAYS,
+    days_after: int = START_DATE_LOOKAHEAD_DAYS,
+) -> Tuple[date, date]:
     today = get_current_sydney_date(current_date)
-    return (
-        today - timedelta(days=END_DATE_GRACE_DAYS),
-        today + timedelta(days=START_DATE_LOOKAHEAD_DAYS),
-    )
+    window_start = today - timedelta(days=days_before)
+    window_end = today + timedelta(days=days_after)
+
+    return window_start, window_end
 
 
-def has_active_date_on_or_after(
+def has_active_date_in_range(
     start_date: date,
     end_date: date,
     active_weekdays: Tuple[bool, ...],
-    min_date: date,
+    window_start: date,
+    window_end: date,
     added_dates: Set[date],
     removed_dates: Set[date],
 ) -> bool:
-    if any(d >= min_date for d in added_dates):
-        return True
-
-    if end_date < min_date or start_date > end_date or not any(active_weekdays):
+    if window_start > window_end:
         return False
 
-    day = max(start_date, min_date)
-    while day <= end_date:
-        if active_weekdays[day.weekday()] and day not in removed_dates:
-            return True
-        day += timedelta(days=1)
-
-    return False
-
-
-def has_active_date_on_or_before(
-    start_date: date,
-    end_date: date,
-    active_weekdays: Tuple[bool, ...],
-    max_date: date,
-    added_dates: Set[date],
-    removed_dates: Set[date],
-) -> bool:
-    if any(d <= max_date for d in added_dates):
+    if any(window_start <= d <= window_end for d in added_dates):
         return True
 
-    if start_date > max_date or start_date > end_date or not any(active_weekdays):
+    effective_start = max(start_date, window_start)
+    effective_end = min(end_date, window_end)
+    if effective_start > effective_end or not any(active_weekdays):
         return False
 
-    day = start_date
-    upper = min(end_date, max_date)
-    while day <= upper:
+    day = effective_start
+    while day <= effective_end:
         if active_weekdays[day.weekday()] and day not in removed_dates:
             return True
         day += timedelta(days=1)
@@ -89,8 +75,8 @@ def has_active_date_on_or_before(
 
 def service_should_be_kept(
     row: pd.Series,
-    min_end_date: date,
-    max_start_date: date,
+    window_start: date,
+    window_end: date,
     added_dates: Set[date],
     removed_dates: Set[date],
 ) -> bool:
@@ -98,13 +84,14 @@ def service_should_be_kept(
     end_date = parse_gtfs_date(row["end_date"])
     active_weekdays = tuple(int(row[col]) == 1 for col in WEEKDAY_COLUMNS)
 
-    return (
-        has_active_date_on_or_after(
-            start_date, end_date, active_weekdays, min_end_date, added_dates, removed_dates
-        )
-        and has_active_date_on_or_before(
-            start_date, end_date, active_weekdays, max_start_date, added_dates, removed_dates
-        )
+    return has_active_date_in_range(
+        start_date,
+        end_date,
+        active_weekdays,
+        window_start,
+        window_end,
+        added_dates,
+        removed_dates,
     )
 
 
@@ -114,8 +101,14 @@ def cull_services_and_trips(
     trips_csv: pd.DataFrame,
     stop_time_csv: pd.DataFrame,
     current_date: Optional[date] = None,
+    days_before: int = END_DATE_GRACE_DAYS,
+    days_after: int = START_DATE_LOOKAHEAD_DAYS,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    min_end_date, max_start_date = get_active_date_bounds(current_date)
+    window_start, window_end = get_active_date_bounds(
+        current_date=current_date,
+        days_before=days_before,
+        days_after=days_after,
+    )
 
     added_dates_by_service: Dict[str, Set[date]] = {}
     removed_dates_by_service: Dict[str, Set[date]] = {}
@@ -132,8 +125,8 @@ def cull_services_and_trips(
         [
             service_should_be_kept(
                 row,
-                min_end_date,
-                max_start_date,
+                window_start,
+                window_end,
                 added_dates_by_service.get(f"{row['service_id']}", set()),
                 removed_dates_by_service.get(f"{row['service_id']}", set()),
             )
@@ -218,9 +211,25 @@ def cli() -> None:
 @click.command()
 @click.option('--input-folder', '-i', required=True)
 @click.option('--output-folder', '-o', required=True)
+@click.option(
+    '--days-before',
+    type=click.IntRange(min=0),
+    default=END_DATE_GRACE_DAYS,
+    show_default=True,
+    help='Number of days prior to the current Australia/Sydney date to retain services.',
+)
+@click.option(
+    '--days-after',
+    type=click.IntRange(min=0),
+    default=START_DATE_LOOKAHEAD_DAYS,
+    show_default=True,
+    help='Number of days after the current Australia/Sydney date to include services.',
+)
 def process(
     input_folder: str,
     output_folder: str,
+    days_before: int,
+    days_after: int,
 ):
     stop_csv = pd.read_csv(Path(input_folder).joinpath("stops.txt"), keep_default_na=False)
     route_csv = pd.read_csv(Path(input_folder).joinpath("routes.txt"), keep_default_na=False)
@@ -235,6 +244,8 @@ def process(
         calendar_date_csv,
         trips_csv,
         stop_time_csv,
+        days_before=days_before,
+        days_after=days_after,
     )
 
     route_csv['school'] = route_csv['route_id'].apply(route_is_school_only)
