@@ -57,7 +57,7 @@ class StopRouteEdge(Edge):
             0,
             0,
             0,
-            set_bits(self.available_services, 3),
+            set_bits(self.available_services, service_byte_count),
             0b11
         )
 
@@ -73,7 +73,7 @@ class RouteStopEdge(Edge):
             0,
             0,
             0,
-            bytes(bytearray(3)),
+            bytes(bytearray(service_byte_count)),
             0b01
         )
 
@@ -96,7 +96,7 @@ class TravelEdge(Edge):
             self.travel_time,
             self.departure_time,
             self.trip_index,
-            set_bits(self.available_services, 3),
+            set_bits(self.available_services, service_byte_count),
             (0b00 |
              (int(self.wheelchair_accessible) << 2) |
              (int(self.bikes_allowed) << 3) |
@@ -116,7 +116,7 @@ class TransferEdge(Edge):
             self.travel_time,
             0,
             0,
-            bytes(bytearray(3)),
+            bytes(bytearray(service_byte_count)),
             0b10,
         )
 
