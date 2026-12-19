@@ -26,7 +26,7 @@ def set_bits(bits: Set[int], size: int) -> bytes:
     for bit in bits:
         bit_index = bit % 8
         byte_index = bit // 8
-        data[byte_index] = byte_index | (1 << bit_index)
+        data[byte_index] |= (1 << bit_index)
 
     return bytes(data)
 
@@ -439,7 +439,7 @@ class ByteNetworkGraphGeneratorV2(Writer):
             stop_index,
             stop.location.lat,
             stop.location.lng,
-            stop.accessibility.wheelchair == 2
+            stop.accessibility.wheelchair == 1
         )
 
         return NodeAndIndex(out, stop_index)
