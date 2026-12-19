@@ -1,9 +1,112 @@
 import base64
 import hashlib
+from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import Dict, Optional, Set, Tuple
+from zoneinfo import ZoneInfo
 
 import click
 import pandas as pd
+
+SYDNEY_TZ = ZoneInfo("Australia/Sydney")
+WEEKDAY_COLUMNS = (
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+)
+
+
+def parse_gtfs_date(value) -> date:
+    return datetime.strptime(str(value).strip(), "%Y%m%d").date()
+
+
+def get_cutoff_date(current_date: Optional[date] = None) -> date:
+    if current_date is None:
+        current_date = datetime.now(SYDNEY_TZ).date()
+    return current_date - timedelta(days=1)
+
+
+def service_is_active_from(
+    row: pd.Series,
+    cutoff_date: date,
+    added_dates: Set[date],
+    removed_dates: Set[date],
+) -> bool:
+    if any(d >= cutoff_date for d in added_dates):
+        return True
+
+    start_date = parse_gtfs_date(row["start_date"])
+    end_date = parse_gtfs_date(row["end_date"])
+    if end_date < cutoff_date or start_date > end_date:
+        return False
+
+    active_weekdays = tuple(int(row[col]) == 1 for col in WEEKDAY_COLUMNS)
+    if not any(active_weekdays):
+        return False
+
+    day = max(start_date, cutoff_date)
+    while day <= end_date:
+        if active_weekdays[day.weekday()] and day not in removed_dates:
+            return True
+        day += timedelta(days=1)
+
+    return False
+
+
+def cull_ended_services_and_trips(
+    calendar_csv: pd.DataFrame,
+    calendar_date_csv: pd.DataFrame,
+    trips_csv: pd.DataFrame,
+    stop_time_csv: pd.DataFrame,
+    current_date: Optional[date] = None,
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    cutoff_date = get_cutoff_date(current_date)
+
+    added_dates_by_service: Dict[str, Set[date]] = {}
+    removed_dates_by_service: Dict[str, Set[date]] = {}
+    for _, row in calendar_date_csv.iterrows():
+        service_id = f"{row['service_id']}"
+        exception_date = parse_gtfs_date(row["date"])
+        exception_type = int(row["exception_type"])
+        if exception_type == 1:
+            added_dates_by_service.setdefault(service_id, set()).add(exception_date)
+        elif exception_type == 2:
+            removed_dates_by_service.setdefault(service_id, set()).add(exception_date)
+
+    keep_calendar_mask = pd.Series(
+        [
+            service_is_active_from(
+                row,
+                cutoff_date,
+                added_dates_by_service.get(f"{row['service_id']}", set()),
+                removed_dates_by_service.get(f"{row['service_id']}", set()),
+            )
+            for _, row in calendar_csv.iterrows()
+        ],
+        index=calendar_csv.index,
+        dtype=bool,
+    )
+
+    calendar_csv = calendar_csv[keep_calendar_mask].copy()
+    active_service_ids = set(calendar_csv["service_id"].astype(str))
+
+    calendar_date_csv = calendar_date_csv[
+        calendar_date_csv["service_id"].astype(str).isin(active_service_ids)
+    ].copy()
+    trips_csv = trips_csv[
+        trips_csv["service_id"].astype(str).isin(active_service_ids)
+    ].copy()
+
+    active_trip_ids = set(trips_csv["trip_id"].astype(str))
+    stop_time_csv = stop_time_csv[
+        stop_time_csv["trip_id"].astype(str).isin(active_trip_ids)
+    ].copy()
+
+    return calendar_csv, calendar_date_csv, trips_csv, stop_time_csv
 
 
 def map_route_id(route_id: str) -> str:
@@ -36,6 +139,7 @@ service_id_map = {}
 
 
 def generate_service_id_map(calendar_csv: pd.DataFrame):
+    service_id_map.clear()
     for index, row in calendar_csv.iterrows():
         service_id_map[f"{row['service_id']}"] = (f"{row['service_id']}-" +
             base64.urlsafe_b64encode(
@@ -73,6 +177,13 @@ def process(
     shape_csv = pd.read_csv(Path(input_folder).joinpath("shapes.txt"), keep_default_na=False)
     stop_time_csv = pd.read_csv(Path(input_folder).joinpath("stop_times.txt"), keep_default_na=False)
     trips_csv = pd.read_csv(Path(input_folder).joinpath("trips.txt"), keep_default_na=False)
+
+    calendar_csv, calendar_date_csv, trips_csv, stop_time_csv = cull_ended_services_and_trips(
+        calendar_csv,
+        calendar_date_csv,
+        trips_csv,
+        stop_time_csv,
+    )
 
     route_csv['school'] = route_csv['route_id'].apply(route_is_school_only)
     stop_csv['school'] = stop_csv['stop_name'].apply(stop_is_school_only)
